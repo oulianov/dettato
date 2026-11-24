@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -94,6 +95,12 @@ class Dettato:
                 raise ValueError("pass the sample rate with an array")
             name, a = "<array>", A.Audio(np.asarray(source, np.float32), int(rate))
         x = a.at(16000)
+        # The drum model needs none of the pitched stages: its feature extraction (CPU) overlaps them in a thread.
+        drums = None
+        if a.rate >= MIN_SOURCE_RATE:
+            pool = ThreadPoolExecutor(max_workers=1)
+            drums = pool.submit(self.drums.transcribe, a.at(44100))
+            pool.shutdown(wait=False)
         rep, _, rinfo = self.repairer(self.transcriber, x)
         notes = np.stack([rep["onset"], np.maximum(rep["offset"], rep["onset"] + MIN_END_S), rep["pitch"].astype(np.float64)], 1)
         if str(self.device).startswith("cuda"):
@@ -103,8 +110,8 @@ class Dettato:
         info = {"notes": {"transcribed": rinfo["transcribed"], "dropped": rinfo["dropped"], "inserted": rinfo["inserted"],
                           "grouped": int(sum(len(t.notes) for t in tracks))},
                 "tuning_cents": ginfo.get("tuning_cents")}
-        if a.rate >= MIN_SOURCE_RATE:
-            hits = self.drums.transcribe(a.at(44100))
+        if drums is not None:
+            hits = drums.result()
             if hits:
                 d = np.array([[h["onset"], h["offset"], h["pitch"], max(1, min(127, int(round(h["velocity"] * 127))))] for h in hits],
                              np.float64)

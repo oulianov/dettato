@@ -21,7 +21,21 @@ C_H = 368
 N_MAP = 33
 N_EV = N_MAP + 2 * C_H          # 769
 Q = 32.0
-MAX_S_1PASS = 250.0             # longer recordings gather the hidden state in a second pass (bounded memory)
+MAX_S_1PASS = 250.0             # on the CPU, longer recordings gather the hidden state in a second pass (bounded memory)
+ONE_PASS_MEMORY_FRACTION = 0.5  # on a GPU, one pass while the hidden-state buffer fits in this share of free memory
+
+
+def one_pass(transcriber, n_samples: int) -> bool:
+    """Whether the main transcriber pass can also hold the song's hidden state, which saves running the transcriber twice.
+
+    On a GPU the buffer (T, 88, 368) float16 is checked against free memory, with the same again as headroom for the passes
+    that fill and read it; a 5-minute song needs about 1 GB."""
+    if transcriber.device.type != "cuda":
+        return n_samples <= MAX_S_1PASS * SR
+    frames = int(np.ceil(n_samples / SR / transcriber.hop)) + 1
+    needed = 2 * frames * N_KEYS * C_H * 2
+    free, _ = torch.cuda.mem_get_info(transcriber.device)
+    return needed <= ONE_PASS_MEMORY_FRACTION * free
 
 
 def _map_feats(own, other, L, A, B):
@@ -147,8 +161,8 @@ def transcribe_with_evidence(transcriber, audio, batch=2):
     """Run the transcriber and compute every note's evidence.
     -> (notes dict as Transcriber.notes, maps, ev (N, 769) float32 row-aligned with the notes)."""
     hop = transcriber.hop
-    one_pass = len(audio) <= MAX_S_1PASS * SR
-    maps, buf = transcriber.run(audio, hop_frac=0.25, batch=batch, taps=("hidden",) if one_pass else ())
+    single = one_pass(transcriber, len(audio))
+    maps, buf = transcriber.run(audio, hop_frac=0.25, batch=batch, taps=("hidden",) if single else ())
     res = transcriber.notes(maps)
     T_ = maps["onset"].shape[0]
     L = (res["pitch"] - PITCH_LO).astype(np.int64)
@@ -156,7 +170,7 @@ def transcribe_with_evidence(transcriber, audio, batch=2):
     B = np.clip(np.round(res["offset"] / hop).astype(np.int64), A + 1, T_)
     S = res["slot"].astype(np.int64)
     mf = map_evidence(maps, L, A, B, S)
-    if one_pass:
+    if single:
         at, mean = gather_hidden(buf.pop("hidden"), L, A, B, transcriber.device)
     else:
         at, mean = gather_hidden_2pass(transcriber, audio, L, A, B, batch)
