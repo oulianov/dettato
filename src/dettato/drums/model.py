@@ -24,10 +24,37 @@ N_MEL = 160                              # lo + hi bands
 N_CQ = 120
 KEYS = list(range(27, 88))               # drum keys (GM numbering) of the drum logits
 TIMPANI_KEYS = list(range(41, 54))       # keys of the timpani logits (key = pitch)
+GRU_CHUNK = 1 << 15                      # cuDNN rejects RNN sequences longer than 65,535 steps (CUDNN_STATUS_NOT_SUPPORTED)
 
 
 def _act(name):
     return {"relu": nn.ReLU, "silu": nn.SiLU, "gelu": nn.GELU}[name]()
+
+
+def song_gru(rnn: nn.GRU, x: torch.Tensor, chunk: int = GRU_CHUNK) -> torch.Tensor:
+    """``rnn(x)[0]`` for a bidirectional batch-first GRU over a whole song (B, T, D), at any length T.
+
+    Longer than ``chunk`` steps, each layer runs in chunks with its hidden states carried over: one call takes the next
+    forward chunk (cut from the start) and the next backward chunk (cut from the end) stacked on the batch axis, and keeps
+    the forward half of the first one's output and the backward half of the second one's. Same result as one pass."""
+    T = x.shape[1]
+    if T <= chunk:
+        return rnn(x)[0]
+    B, H = x.shape[0], rnn.hidden_size
+    w = rnn._flat_weights
+    per_layer = len(w) // rnn.num_layers
+    for layer in range(rnn.num_layers):
+        weights = w[layer * per_layer:(layer + 1) * per_layer]
+        h = x.new_zeros(2, 2 * B, H)
+        fwd, bwd = [], []
+        for s in range(0, T, chunk):
+            n = min(chunk, T - s)
+            y, h = torch._VF.gru(torch.cat([x[:, s:s + n], x[:, T - s - n:T - s]]), h, weights, rnn.bias, 1, 0.0, False, True,
+                                 True)
+            fwd.append(y[:B, :, :H])
+            bwd.append(y[B:, :, H:])
+        x = torch.cat([torch.cat(fwd, 1), torch.cat(bwd[::-1], 1)], -1)
+    return x
 
 
 class Res2d(nn.Module):
@@ -116,7 +143,7 @@ class GRUBlock(nn.Module):
 
     def forward(self, x):
         with torch.autocast(x.device.type, enabled=False):
-            y, _ = self.rnn(self.norm(x.float()))
+            y = song_gru(self.rnn, self.norm(x.float()))
         return x + self.out(y)
 
 
@@ -164,7 +191,7 @@ class FamilyHeads(nn.Module):
         z = self.rest(h).float()
         with torch.autocast(h.device.type, enabled=False):
             hf = h.float()
-            parts = [hd(torch.cat([tw(hf)[0], hf], -1)) for tw, hd in zip(self.towers, self.heads)]
+            parts = [hd(torch.cat([song_gru(tw, hf), hf], -1)) for tw, hd in zip(self.towers, self.heads)]
         return z.index_copy(-1, self.idx, torch.cat(parts, -1))
 
 
@@ -275,7 +302,7 @@ class OrchestralExpert(nn.Module):
         n = min(h0.shape[1], cq.shape[1])
         h0, z0, v0, cq = h0[:, :n], z0[:, :n], v0[:, :n], cq[:, :n]
         a = F.silu(self.inp(torch.cat([h0.float(), cq, torch.sigmoid(z0.float())], -1)))
-        r, _ = self.rnn(a)
+        r = song_gru(self.rnn, a)
         B, Tn, D = r.shape
         q, k, v = self.qkv(r).view(B, Tn, 3, self.heads, D // self.heads).permute(2, 0, 3, 1, 4)
         att = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, Tn, D)

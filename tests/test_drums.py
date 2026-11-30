@@ -1,8 +1,10 @@
 """CPU smoke test of the drum stage (skipped when the weights cannot be loaded)."""
 import numpy as np
 import pytest
+import torch
 
 from dettato.drums import FPS, MIN_SOURCE_RATE, DrumTranscriber, features, peaks
+from dettato.drums.model import song_gru
 
 
 @pytest.fixture(scope="module")
@@ -32,6 +34,15 @@ def test_peaks():
     p[3, 0], p[4, 0], p[8, 1] = 0.9, 0.6, 0.7
     fr, ln = peaks(p, 0.5)
     assert fr.tolist() == [3, 8] and ln.tolist() == [0, 1]
+
+
+@pytest.mark.parametrize("layers", [1, 2])
+def test_song_gru_in_chunks_matches_one_pass(layers):
+    torch.manual_seed(0)
+    rnn = torch.nn.GRU(6, 5, num_layers=layers, batch_first=True, bidirectional=True).eval()
+    x = torch.randn(2, 23, 6)
+    with torch.no_grad():
+        torch.testing.assert_close(song_gru(rnn, x, chunk=7), rnn(x)[0])
 
 
 def test_transcribe(drums):
