@@ -116,6 +116,18 @@ class Transcriber:
         model.load_state_dict(hub.load_state("transcriber"))
         return cls(model, cfg["thresholds"], device)
 
+    def compile(self, path: str) -> None:
+        """Write the network, compiled ahead of time for this GPU and torch version, to ``path`` (see ``compiled``)."""
+        from .compiled import compile_network
+
+        compile_network(self.model, path, int(round(WIN_S * SR)))
+
+    def load_compiled(self, path: str) -> None:
+        """Run the network from the package that ``compile`` wrote."""
+        from .compiled import load_compiled
+
+        self.model = load_compiled(self.model, path)
+
     @property
     def channels(self) -> int:
         return self.model.head.in_channels
